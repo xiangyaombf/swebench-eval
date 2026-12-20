@@ -1,0 +1,201 @@
+name: PatchEval-Verified 230 official evaluation
+
+# 官方 PatchEval-Verified（230 条，2026-07-24 更新的镜像）口径的判分。
+#
+# 与 patcheval-coverage-226.yml 的区别只有两点：
+#   1) 清单从 226 条换成官方 verified 全量 230 条（多 4 条：CVE-2019-10787 /
+#      CVE-2019-10788 / CVE-2023-26125 / CVE-2024-24747；这 4 条没有生成补丁，
+#      按 no_patch 计入 230 分母）
+#   2) 判分入口用 official：官方 run_evaluation.py 的做法——把补丁挂到
+#      /workspace/fix.patch，在镜像里跑 `cd /workspace && bash fix-run.sh`，
+#      超时 600s（官方 README 写的 600-second command timeout）。
+#      这与镜像自带的验证入口一致，不再依赖 LiveCVEBench 仓库里的 _run_test.sh。
+#      （历史上 coverage-226 是 livecve 口径，两者不能混报。）
+#
+# 分档：solved / test_failed / test_timeout / apply_failed / no_patch / infra_error
+# infra_error 只在镜像拉取失败等真正环境故障时出现。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "patcheval-verified-230/patches/**"
+      - "patcheval-verified-230/rerun.txt"
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: '只跑指定 case（逗号分隔，留空=全部）'
+        required: false
+        default: ''
+      limit:
+        description: '只跑前 N 条（调试用，留空=全部）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      planned: ${{ steps.matrix.outputs.planned }}
+      only: ${{ steps.matrix.outputs.only }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: matrix
+        shell: python
+        env:
+          ONLY_CASES: ${{ github.event.inputs.cases }}
+          LIMIT: ${{ github.event.inputs.limit }}
+        run: |
+          import json, os
+          manifest = json.load(open("patcheval-verified-230/manifest.json", encoding="utf-8"))
+          only = []
+          if os.path.exists("patcheval-verified-230/rerun.txt"):
+              raw = open("patcheval-verified-230/rerun.txt", encoding="utf-8").read()
+              only = [item.strip() for line in raw.splitlines()
+                      for item in line.split(",") if item.strip()]
+          if not only:
+              only = [x.strip() for x in (os.environ.get("ONLY_CASES") or "").split(",") if x.strip()]
+          if only:
+              known = {m["case_id"] for m in manifest}
+              unknown = [c for c in only if c not in known]
+              if unknown:
+                  print(f"✗ rerun.txt / cases 里有 {len(unknown)} 条不在 230 清单中：{unknown[:10]}")
+                  raise SystemExit(1)
+              manifest = [m for m in manifest if m["case_id"] in only]
+          limit = (os.environ.get("LIMIT") or "").strip()
+          if limit.isdigit() and int(limit) > 0:
+              manifest = manifest[: int(limit)]
+          include = [{"case_id": m["case_id"], "language": m.get("language", "unknown")}
+                     for m in manifest]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+              stream.write("matrix=" + json.dumps({"include": include}, separators=(",", ":")) + "\n")
+              stream.write(f"planned={len(include)}\n")
+              stream.write("only=" + ",".join(m["case_id"] for m in include) + "\n")
+          if not include:
+              print("✗ 计划为空：rerun.txt / cases 输入里的 case 一条都不在 230 清单中")
+          print(f"cases to grade: {len(include)}")
+
+  grade:
+    needs: prepare
+    if: needs.prepare.outputs.planned != '0'
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Log in to ghcr (raise anonymous pull limit)
+        continue-on-error: true
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+      - name: Grade one CVE (official harness: fix-run.sh)
+        env:
+          CASE_ID: ${{ matrix.case_id }}
+          GRADE_DIR_NAME: patcheval-verified-230
+          GRADE_SCRIPT: patcheval-grade/grade_task.sh
+          GRADE_HARNESS: official
+          TEST_TIMEOUT_SECONDS: 600
+        run: bash "$GRADE_SCRIPT" "$CASE_ID"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: patcheval-v230-${{ matrix.case_id }}
+          path: |
+            patcheval-verified-230/results/
+            /tmp/test_${{ matrix.case_id }}.log
+          retention-days: 14
+          if-no-files-found: warn
+
+  report:
+    needs: [prepare, grade]
+    if: always() && needs.prepare.outputs.planned != '0'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: artifacts
+      - name: Aggregate results
+        env:
+          PLANNED_ONLY: ${{ needs.prepare.outputs.only }}
+        run: |
+          mkdir -p summary
+          python3 patcheval-grade/summarize_coverage.py \
+            --artifacts artifacts \
+            --manifest patcheval-verified-230/manifest.json \
+            --subset patcheval-coverage/subset58.txt \
+            --only "$PLANNED_ONLY" \
+            --out summary/verified230_summary.json || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patcheval-verified-230-summary
+          path: summary/
+      - name: Publish summary issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const d = JSON.parse(fs.readFileSync('summary/verified230_summary.json', 'utf8'));
+            const marker = `<!-- patcheval-verified-230:${context.runId}:${context.runAttempt} -->`;
+            const missing = d.missing || [];
+            const infra = d.infra_reasons || [];
+            const langRows = Object.entries(d.by_language || {})
+              .sort((a, b) => b[1].total - a[1].total)
+              .map(([k, v]) => `| ${k} | ${v.solved}/${v.total} | ${(v.solved / v.total * 100).toFixed(1)}% | `
+                + `${v.patched_solved}/${v.patched} | ${(v.patched_solved / v.patched * 100).toFixed(1)}% |`)
+              .join('\n');
+            const detail = (d.rows || []).map(r => `| ${r.case_id} | ${r.status} | ${r.solved ? 'yes' : 'no'} | `
+              + `${String(r.detail || '').replace(/\|/g, '\\|').slice(0, 160)} |`).join('\n');
+            const body = `${marker}\n\n`
+              + (d.scoped ? `**定向重跑（本次计划 ${d.manifest_total} 条，非全量）**\n\n`
+                          : `**官方 PatchEval-Verified 230 条（official 口径 · fix-run.sh · 600s）**\n\n`)
+              + `graded ${d.graded}/${d.total} · solved **${d.solved} (${(d.solve_rate * 100).toFixed(1)}%)** `
+              + `· 排除 infra ${d.excluded_infra} 条\n\n`
+              + (missing.length
+                  ? `⚠ **有 ${missing.length} 条完全没有判分结果**（分母不完整）：\n\n`
+                    + missing.map(id => `- ${id}`).join('\n') + '\n\n'
+                  : `✅ 分母完整：${d.manifest_total} 条全部有判分结果。\n\n`)
+              + `状态分布：${JSON.stringify(d.status_counts)}\n\n`
+              + `条件通过率（只算生成了补丁的）: solved ${d.patched_solved}/${d.patched_total} `
+              + `(${(d.patched_solve_rate * 100).toFixed(1)}%)；no_patch ${d.no_patch} · apply_failed ${d.apply_failed}\n\n`
+              + (Object.keys(d.fail_kinds || {}).length
+                  ? `失败形态：${JSON.stringify(d.fail_kinds)}\n\n` : '')
+              + (infra.length
+                  ? `infra 排除明细（${infra.length} 条，未计入分母）：\n\n`
+                    + infra.map(r => `- ${r.case_id}: ${String(r.detail).replace(/\|/g, '\\|')}`).join('\n')
+                    + '\n\n' : '')
+              + `### 分语言\n\n| language | 整体 solved/total | 整体率 | 有补丁 solved/total | 条件率 |\n`
+              + `|---|---|---|---|---|\n${langRows || '| - | - | - | - | - |'}\n\n`
+              + `<details><summary>逐条结果</summary>\n\n| case | status | solved | 说明 |\n|---|---|---|---|\n`
+              + `${detail}\n\n</details>\n\n`
+              + `[Actions run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}`
+              + `/actions/runs/${context.runId})`;
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: (d.scoped ? `[PatchEval-Verified 230] 定向重跑 ${d.manifest_total} 条: `
+                               : `[PatchEval-Verified 230] run ${context.runId}: `)
+                + `solved ${d.solved}/${d.graded}`,
+              body
+            });
+      - name: Verify denominator is complete
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          d = json.load(open("summary/verified230_summary.json", encoding="utf-8"))
+          missing = d.get("missing") or []
+          if missing:
+              print(f"✗ 分母不完整：{len(missing)} 条无结果 -> {missing[:20]}")
+              sys.exit(1)
+          print(f"✓ 分母完整：{d['manifest_total']} 条全部有结果")
+          PY
