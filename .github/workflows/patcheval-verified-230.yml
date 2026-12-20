@@ -97,7 +97,7 @@ jobs:
       - name: Log in to ghcr (raise anonymous pull limit)
         continue-on-error: true
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-      - name: Grade one CVE (official harness: fix-run.sh)
+      - name: Grade one CVE (official harness, fix-run.sh)
         env:
           CASE_ID: ${{ matrix.case_id }}
           GRADE_DIR_NAME: patcheval-verified-230
