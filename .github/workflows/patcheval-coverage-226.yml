@@ -1,0 +1,291 @@
+name: PatchEval coverage 226 evaluation
+
+# 全量覆盖集判分（PatchEval-verified 226 条，Go/JS/Python，CWE 39 类全覆盖）。
+#
+# 与 patcheval-verified-58.yml 的关系：
+# - 58 条是「均衡子集」，语言无偏但 CWE 分布中等偏移（JSD=0.136），只用作与历史基线
+#   逐条对比的趋势指标；
+# - 本 workflow 跑的是**全量覆盖集**，CWE 分布与上游几乎一致（JSD=0.0002），
+#   是「演绎智能体到底行不行」的主结论口径。
+#
+# 判据与 58 条完全一致：docker pull 官方镜像 → git apply 模型补丁 → 跑上游
+# tests/_run_test.sh → 退出码二值判定。上游测试文件不落仓库，每次现拉。
+#
+# 分档：solved / test_failed / test_timeout / apply_failed / no_patch / infra_error
+# infra_error 不计入分母（镜像拉取失败、测试脚本自身崩溃），其余全部计入。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      # 只由「补丁入库」和「手动重跑」触发。
+      # 刻意**不把自己列进来**：改 workflow 顺带触发的全量判分会用空 patches 跑一遍，
+      # 结果是 226 条全 no_patch、issue 标题写着 solved 0/226——
+      # 一个纯属自己配置动作造成的「全军覆没」，和模型能力毫无关系，
+      # 留在 issue 列表里只会污染历次对照。
+      - "patcheval-coverage/patches/**"
+      - "patcheval-coverage/rerun.txt"
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: '只跑指定 case（逗号分隔，留空=全部）'
+        required: false
+        default: ''
+      limit:
+        description: '只跑前 N 条（调试用，留空=全部）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      planned: ${{ steps.matrix.outputs.planned }}
+      only: ${{ steps.matrix.outputs.only }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: matrix
+        shell: python
+        env:
+          ONLY_CASES: ${{ github.event.inputs.cases }}
+          LIMIT: ${{ github.event.inputs.limit }}
+        run: |
+          import json, os
+          manifest = json.load(open("patcheval-coverage/manifest.json", encoding="utf-8"))
+          only = []
+          if os.path.exists("patcheval-coverage/rerun.txt"):
+              raw = open("patcheval-coverage/rerun.txt", encoding="utf-8").read()
+              only = [item.strip() for line in raw.splitlines()
+                      for item in line.split(",") if item.strip()]
+          if not only:
+              only = [x.strip() for x in (os.environ.get("ONLY_CASES") or "").split(",") if x.strip()]
+          if only:
+              manifest = [m for m in manifest if m["case_id"] in only]
+          limit = (os.environ.get("LIMIT") or "").strip()
+          if limit.isdigit() and int(limit) > 0:
+              manifest = manifest[: int(limit)]
+          include = [{"case_id": m["case_id"], "language": m.get("language", "unknown")}
+                     for m in manifest]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+              stream.write("matrix=" + json.dumps({"include": include}, separators=(",", ":")) + "\n")
+              stream.write(f"planned={len(include)}\n")
+              # 本次**计划**跑的 case 清单，report job 用它当分母。
+              # 定向重跑/试跑只跑几条时，分母必须跟着缩小——否则汇总脚本会拿
+              # 完整 manifest 去比对，把剩下两百条全判成「静默丢失」，分母校验反而
+              # 每次重跑都变红，久了就没人看这个红灯了。
+              stream.write("only=" + ",".join(m["case_id"] for m in include) + "\n")
+          if not include:
+              # 空矩阵会让 grade job 直接报 "Matrix vector does not contain any values"，
+              # 报错信息完全指不到真实原因（多半是 rerun.txt 或 cases 输入写了清单里
+              # 没有的 ID）。这里提前说清楚，别让人去猜矩阵语法。
+              print("✗ 计划为空：rerun.txt / cases 输入里的 case 一条都不在 226 清单中")
+          print(f"cases to grade: {len(include)}")
+
+  grade:
+    needs: prepare
+    # 空计划直接跳过，避免假失败：没东西可判，不该产出「solved 0/0」的成绩单
+    if: needs.prepare.outputs.planned != '0'
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch official tests
+        env:
+          CASE_ID: ${{ matrix.case_id }}
+          GRADE_DIR_NAME: patcheval-coverage
+        # 拉取失败不能中断这个 job：一旦中断，后面「Grade one CVE」不跑 → 没有 result.json
+        # → 该 case 在汇总里**静默消失**，分母悄悄变小。宁可让 grade_task 判定
+        # 「缺 _run_test.sh → infra_error」，至少它出现在 excluded_infra 里带原因。
+        continue-on-error: true
+        run: bash patcheval-grade/fetch_tests.sh "$CASE_ID"
+      - name: Log in to ghcr (raise anonymous pull limit)
+        # 226 条矩阵并发拉 ghcr，匿名限额很容易打满，表现是「大批 pull 失败 → 全 infra」。
+        # 那会把「环境拉不下来」伪装成「模型不会修」，等于凭空造出一批 infra 排除项。
+        continue-on-error: true
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Grade one CVE
+        env:
+          CASE_ID: ${{ matrix.case_id }}
+          GRADE_DIR_NAME: patcheval-coverage
+          # 脚本本体只有一份（patcheval-grade/grade_task.sh），通过目录名参数复用
+          GRADE_SCRIPT: patcheval-grade/grade_task.sh
+        run: bash "$GRADE_SCRIPT" "$CASE_ID"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: patcheval-cov-${{ matrix.case_id }}
+          path: |
+            patcheval-coverage/results/
+            /tmp/apply_${{ matrix.case_id }}.log
+            /tmp/test_${{ matrix.case_id }}.log
+          retention-days: 14
+          if-no-files-found: warn
+
+  report:
+    needs: [prepare, grade]
+    # 必须是 always() && 条件：只写条件不带 always()，grade 失败或跳过时
+    # 这个 job 会被连带跳过——而「判分崩了、缺哪几条」恰恰是最需要发 issue 的场景。
+    # 计划为空（0 条）时不发：一份「solved 0/0」的成绩单没有信息量，只会污染对照。
+    if: always() && needs.prepare.outputs.planned != '0'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        # continue-on-error：一条 artifact 都没有时（整个矩阵都崩在 checkout/拉镜像）
+        # 这个 action 会直接失败，report 就停在第一步——连「226 条全没结果」这份
+        # 最该看到的报告都发不出来。宁可拿空目录继续跑，让汇总把缺失逐条列清。
+        continue-on-error: true
+        with:
+          path: artifacts
+      - name: Aggregate results
+        env:
+          PLANNED_ONLY: ${{ needs.prepare.outputs.only }}
+        run: |
+          mkdir -p summary
+          # 汇总逻辑放在 patcheval-grade/summarize_coverage.py：
+          # 它负责分母完整性校验（计划里有、results 里没有的 case 全部列出来）。
+          # 注意这里**不让它失败**——后面还要发 issue，issue 里必须能看到缺了哪几条；
+          # 是否真的缺，交给最后那个 "Verify denominator" 步骤判定。
+          python3 patcheval-grade/summarize_coverage.py \
+            --artifacts artifacts \
+            --manifest patcheval-coverage/manifest.json \
+            --subset patcheval-coverage/subset58.txt \
+            --only "$PLANNED_ONLY" \
+            --out summary/patcheval_coverage_summary.json || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patcheval-coverage-summary
+          path: summary/
+      - name: Publish summary issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const data = JSON.parse(fs.readFileSync('summary/patcheval_coverage_summary.json', 'utf8'));
+            const marker = `<!-- patcheval-coverage-226:${context.runId}:${context.runAttempt} -->`;
+            const rows = (obj) => Object.entries(obj || {})
+              .sort((a, b) => b[1].total - a[1].total)
+              .map(([k, v]) => `| ${k} | ${v.solved}/${v.total} | ${(v.solved / v.total * 100).toFixed(1)}% |`)
+              .join('\n');
+            // 分语言必须同时给整体率与条件率：JS 整体只有 24%，但其中 29 条
+            // 是压根没生成补丁。只看整体会得出「JS 修不好」的结论，
+            // 实际是「JS 生成不出补丁」——这两件事的改法完全不同。
+            const langRows = (d) => Object.entries(d.by_language || {})
+              .sort((a, b) => b[1].total - a[1].total)
+              .map(([k, v]) => {
+                const cond = v.patched ? (v.patched_solved / v.patched * 100).toFixed(1) + '%' : '-';
+                return `| ${k} | ${v.solved}/${v.total} | `
+                  + `${(v.solved / v.total * 100).toFixed(1)}% | `
+                  + `${v.patched_solved}/${v.patched} | ${cond} |`;
+              })
+              .join('\n');
+            const detail = (data.rows || []).map(r =>
+              `| ${r.case_id} | ${r.status} | ${r.solved ? 'yes' : 'no'} | `
+              + `${String(r.detail || '').replace(/\|/g, '\\|').slice(0, 160)} |`
+            ).join('\n');
+            const missing = data.missing || [];
+            const missingBlock = missing.length
+              ? `⚠ **有 ${missing.length} 条 case 完全没有判分结果**（矩阵里在、results 里没有）：`
+                + `分母不完整，本次分数不可直接引用。\n\n`
+                + missing.map(id => `- ${id}`).join('\n') + '\n\n'
+              : `✅ 分母完整：manifest ${data.manifest_total} 条全部有判分结果。\n\n`;
+            const infra = data.infra_reasons || [];
+            const infraBlock = infra.length
+              ? `<details><summary>infra 排除明细（${infra.length} 条，未计入分母）`
+                + `</summary>\n\n| case | reason |\n|---|---|\n`
+                + infra.map(r => `| ${r.case_id} | ${String(r.detail).replace(/\|/g, '\\|')} |`).join('\n')
+                + `\n\n</details>\n\n`
+              : '';
+            const body = `${marker}\n\n`
+              + (data.scoped
+                  ? `**定向重跑（本次计划 ${data.manifest_total} 条，非全量 226）**\n\n`
+                  : `**全量覆盖集 226 条（Go/JS/Py, CWE 39 类）**\n\n`)
+              + `graded ${data.graded}/${data.total} · solved **${data.solved} `
+              + `(${(data.solve_rate * 100).toFixed(1)}%)** · 排除 infra ${data.excluded_infra} 条\n\n`
+              + missingBlock
+              + (data.scoped
+                  // 定向重跑只覆盖少数 case，套用「58 条子集」口径毫无意义，
+                  // 更糟的是会让人把这几条的通过率当成整体成绩。
+                  ? `> 本次只跑了清单里的指定 case，结果不能当作全量分数引用。\n\n`
+                  : `其中 58 条均衡子集：solved ${data.subset58.solved}/${data.subset58.graded} `
+                    + `(${(data.subset58.solve_rate * 100).toFixed(1)}%)`
+                    + `——与全量同批同判据，可直接对照「子集 vs 全量」的差异。\n\n`)
+              + `状态分布：${JSON.stringify(data.status_counts)}\n\n`
+              + `> 空补丁（no_patch）计 ${data.no_patch} 条、apply_failed ${data.apply_failed} 条，`
+              + `全部计入分母——生成不出、贴不上就是没修好。\n\n`
+              // 两个通过率必须并列：整体=端到端（含生成失败），条件=有补丁前提下
+              // 修对的比例。下面分语言表如果不区分这两者，JS 会因为空补丁多而
+              // 显得特别差，看上去像「JS 修不好」，实际是「JS 生成不出补丁」。
+              + `**条件通过率**（只算生成了补丁的 case）：`
+              + `solved ${data.patched_solved}/${data.patched_total} `
+              + `(${(data.patched_solve_rate * 100).toFixed(1)}%)`
+              + `——整体 ${(data.solve_rate * 100).toFixed(1)}% 与它的差额，`
+              + `就是「补丁没生成出来」这一段损失。\n\n`
+              // 失败形态分布：只回答「下一阶段该改哪里」，不参与判定。
+              // 「期望抛异常却没抛」= 修复没阻断危险路径；「断言值不符」= 改错分支或改过头。
+              // 这两种在生成侧对应完全不同的改法，混成一个 test_failed 数字就看不出来。
+              + (Object.keys(data.fail_kinds || {}).length
+                  ? `**失败形态分布**（只统计未通过的 ${(data.fail_kinds
+                      ? Object.values(data.fail_kinds).reduce((a, b) => a + b, 0) : 0)} 条）：`
+                    + `\n\n| 形态 | 条数 | 含义 |\n|---|---|---|\n`
+                    + Object.entries(data.fail_kinds)
+                        .sort((a, b) => b[1] - a[1])
+                        .map(([k, v]) => `| ${k} | ${v} | ${
+                          {
+                            no_exception_raised: '期望抛异常却没抛 —— 修复未阻断危险输入',
+                            symbol_undefined: '补丁引用了不存在的符号 —— 补丁构造缺陷',
+                            compile_error: '语法/编译不过 —— 补丁本身不合法',
+                            module_missing: '模块缺失 —— 依赖或环境问题',
+                            build_env: '构建环境阻塞（go.mod/npm）',
+                            assertion_mismatch: '断言值不符 —— 改错分支或改过头',
+                            over_blocking: '正常输入被误拦',
+                            unspecified: '旧结果无此字段（改动前跑的批次）',
+                          }[k] || '-'
+                        } |`)
+                        .join('\n')
+                    + `\n\n`
+                  : '')
+              + infraBlock
+              + `### 分语言\n\n`
+              + `| language | 整体 solved/total | 整体率 | 有补丁 solved/total | 条件率 |\n`
+              + `|---|---|---|---|---|\n`
+              + `${langRows(data) || '| - | - | - | - | - |'}\n\n`
+              + `### 分 CWE\n\n| cwe | solved/total | rate |\n|---|---|---|\n${rows(data.by_cwe) || '| - | - | - |'}\n\n`
+              + `<details><summary>逐条结果</summary>\n\n| case | status | solved | 说明 |\n|---|---|---|---|\n`
+              + `${detail}\n\n</details>\n\n`
+              + `[Actions run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}`
+              + `/actions/runs/${context.runId})`;
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: (data.scoped
+                ? `[PatchEval coverage] 定向重跑 ${data.manifest_total} 条: `
+                : `[PatchEval coverage 226] run ${context.runId}: `)
+                + `solved ${data.solved}/${data.graded}`,
+              body
+            });
+      - name: Verify denominator is complete
+        # issue 已经发出去了，这里才决定这个 job 红不红：缺 case 时宁可报失败，
+        # 也不要让一份「分母悄悄变小」的成绩单看起来像正常结果。
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          data = json.load(open("summary/patcheval_coverage_summary.json", encoding="utf-8"))
+          missing = data.get("missing") or []
+          if missing:
+              print(f"✗ 分母不完整：{len(missing)} 条 case 没有判分结果 -> {missing[:20]}")
+              sys.exit(1)
+          print(f"✓ 分母完整：{data['manifest_total']} 条全部有结果")
+          PY
